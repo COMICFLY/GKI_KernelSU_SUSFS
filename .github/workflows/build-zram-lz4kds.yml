@@ -33,13 +33,45 @@ jobs:
             | tar -xz -C kernel_common
           head -n 5 kernel_common/Makefile
 
-      - name: Fetch crystal_hybridswap driver (v7.6)
+      - name: Fetch crystal_hybridswap driver (v7.6) and fix Linux 6.1 XArray XA_ZERO_ENTRY bug
         run: |
           git clone --depth=1 https://github.com/2108282/zram-lz4kds-sddc-houji-6.1.git upstream_zram
           cp -r upstream_zram/drivers/crystal_hybridswap kernel_common/drivers/block/
           cp -r upstream_zram/include/* kernel_common/include/
           echo 'source "drivers/block/crystal_hybridswap/Kconfig"' >> kernel_common/drivers/block/Kconfig
           echo 'obj-$(CONFIG_CRYSTAL_HYBRIDSWAP) += crystal_hybridswap/' >> kernel_common/drivers/block/Makefile
+
+          python3 - <<'PY'
+          p = "kernel_common/drivers/block/crystal_hybridswap/sddc/crystal_sddc.c"
+          src = open(p, "r", encoding="utf-8").read()
+
+          replacements = [
+              (
+                  "\tunsigned long flags;\n\tbool installed = false;\n\n\txa_lock_irqsave(&sddc->wb_states, flags);\n\tif (__xa_cmpxchg(&sddc->wb_states, index, XA_ZERO_ENTRY, state, GFP_NOWAIT) == XA_ZERO_ENTRY)\n\t\tinstalled = true;\n\txa_unlock_irqrestore(&sddc->wb_states, flags);",
+                  "\tXA_STATE(xas, &sddc->wb_states, index);\n\tunsigned long flags;\n\tbool installed = false;\n\n\txa_lock_irqsave(&sddc->wb_states, flags);\n\tif (xas_load(&xas) == XA_ZERO_ENTRY &&\n\t    !xa_is_err(__xa_cmpxchg(&sddc->wb_states, index, XA_ZERO_ENTRY, state, GFP_NOWAIT)))\n\t\tinstalled = true;\n\txa_unlock_irqrestore(&sddc->wb_states, flags);",
+              ),
+              (
+                  "\tunsigned long flags;\n\tbool released = false;\n\n\txa_lock_irqsave(xa, flags);\n\tif (__xa_cmpxchg(xa, index, XA_ZERO_ENTRY, NULL, GFP_NOWAIT) == XA_ZERO_ENTRY)\n\t\treleased = true;\n\txa_unlock_irqrestore(xa, flags);",
+                  "\tXA_STATE(xas, xa, index);\n\tunsigned long flags;\n\tbool released = false;\n\n\txa_lock_irqsave(xa, flags);\n\tif (xas_load(&xas) == XA_ZERO_ENTRY &&\n\t    !xa_is_err(__xa_cmpxchg(xa, index, XA_ZERO_ENTRY, NULL, GFP_NOWAIT)))\n\t\treleased = true;\n\txa_unlock_irqrestore(xa, flags);",
+              ),
+              (
+                  "\tunsigned long flags;\n\tbool installed = false;\n\n\tif (WARN_ON_ONCE(!state))\n\t\treturn false;\n\n\txa_lock_irqsave(&sddc->slot_states, flags);\n\tif (__xa_cmpxchg(&sddc->slot_states, index, XA_ZERO_ENTRY, state, GFP_NOWAIT) == XA_ZERO_ENTRY)\n\t\tinstalled = true;\n\txa_unlock_irqrestore(&sddc->slot_states, flags);",
+                  "\tXA_STATE(xas, &sddc->slot_states, index);\n\tunsigned long flags;\n\tbool installed = false;\n\n\tif (WARN_ON_ONCE(!state))\n\t\treturn false;\n\n\txa_lock_irqsave(&sddc->slot_states, flags);\n\tif (xas_load(&xas) == XA_ZERO_ENTRY &&\n\t    !xa_is_err(__xa_cmpxchg(&sddc->slot_states, index, XA_ZERO_ENTRY, state, GFP_NOWAIT)))\n\t\tinstalled = true;\n\txa_unlock_irqrestore(&sddc->slot_states, flags);",
+              ),
+              (
+                  "\tunsigned long flags;\n\tbool published = false;\n\n\txa_lock_irqsave(&sddc->refs, flags);\n\tif (__xa_cmpxchg(&sddc->refs, ref->cookie.id, XA_ZERO_ENTRY, ref, GFP_NOWAIT) == XA_ZERO_ENTRY)\n\t\tpublished = true;\n\txa_unlock_irqrestore(&sddc->refs, flags);",
+                  "\tXA_STATE(xas, &sddc->refs, ref->cookie.id);\n\tunsigned long flags;\n\tbool published = false;\n\n\txa_lock_irqsave(&sddc->refs, flags);\n\tif (xas_load(&xas) == XA_ZERO_ENTRY &&\n\t    !xa_is_err(__xa_cmpxchg(&sddc->refs, ref->cookie.id, XA_ZERO_ENTRY, ref, GFP_NOWAIT)))\n\t\tpublished = true;\n\txa_unlock_irqrestore(&sddc->refs, flags);",
+              ),
+          ]
+
+          for i, (old, new) in enumerate(replacements, 1):
+              assert src.count(old) == 1, f"Replacement #{i} matched {src.count(old)} times!"
+              src = src.replace(old, new, 1)
+
+          assert ") == XA_ZERO_ENTRY)" not in src
+          open(p, "w", encoding="utf-8", newline="\n").write(src)
+          print("SUCCESS: Patched all 4 XArray XA_ZERO_ENTRY cmpxchg sites in crystal_sddc.c")
+          PY
 
       - name: Configure and build zram.ko for 6.1.157-Wild
         run: |
@@ -94,5 +126,5 @@ jobs:
       - name: Upload zram.ko and build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zram-lz4kds-sddc-6.1.157-Wild
+          name: zram-lz4kds-sddc-6.1.157-Wild-fixed
           path: out/
