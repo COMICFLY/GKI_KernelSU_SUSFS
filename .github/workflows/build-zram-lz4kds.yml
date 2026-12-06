@@ -1,0 +1,98 @@
+name: Build ZRAM LZ4KDS+SDDC zram.ko (6.1.157-Wild)
+
+on:
+  push:
+    branches: [ feat/zram-lz4kds-61157 ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-zram-ko:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set up Clang 17 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-17 lld-17 llvm-17 gcc-aarch64-linux-gnu bison flex \
+                                  libssl-dev libelf-dev bc ccache zip libncurses-dev curl tar cpio dwarves python3
+          sudo ln -sf /usr/bin/clang-17 /usr/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-17 /usr/bin/ld.lld
+          sudo ln -sf /usr/bin/llvm-ar-17 /usr/bin/llvm-ar
+          sudo ln -sf /usr/bin/llvm-nm-17 /usr/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-objcopy-17 /usr/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-objdump-17 /usr/bin/llvm-objdump
+          sudo ln -sf /usr/bin/llvm-strip-17 /usr/bin/llvm-strip
+          clang --version
+
+      - name: Download exact AOSP 6.1.157 GKI kernel source (14047afecd8b)
+        run: |
+          mkdir -p kernel_common
+          curl -fsSL "https://android.googlesource.com/kernel/common/+archive/14047afecd8bfcb7685edf2d88bb65bbffa31f25.tar.gz" \
+            | tar -xz -C kernel_common
+          head -n 5 kernel_common/Makefile
+
+      - name: Fetch crystal_hybridswap driver (v7.6)
+        run: |
+          git clone --depth=1 https://github.com/2108282/zram-lz4kds-sddc-houji-6.1.git upstream_zram
+          cp -r upstream_zram/drivers/crystal_hybridswap kernel_common/drivers/block/
+          cp -r upstream_zram/include/* kernel_common/include/
+          echo 'source "drivers/block/crystal_hybridswap/Kconfig"' >> kernel_common/drivers/block/Kconfig
+          echo 'obj-$(CONFIG_CRYSTAL_HYBRIDSWAP) += crystal_hybridswap/' >> kernel_common/drivers/block/Makefile
+
+      - name: Configure and build zram.ko for 6.1.157-Wild
+        run: |
+          cd kernel_common
+
+          # Lock exact vermagic matching running 6.1.157-Wild kernel
+          printf '#!/bin/sh\necho "-Wild"\n' > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+
+          make ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- gki_defconfig
+
+          # Match running 6.1.157-Wild ABI config (LTO_NONE + CFI_CLANG + SCS + MODVERSIONS)
+          ./scripts/config \
+            --disable LTO_CLANG_FULL \
+            --disable LTO_CLANG_THIN \
+            --enable LTO_NONE \
+            --enable CFI_CLANG \
+            --enable SHADOW_CALL_STACK \
+            --enable MODVERSIONS \
+            --disable TRIM_UNUSED_KSYMS \
+            --disable ZRAM \
+            --module ZSMALLOC \
+            --module CRYSTAL_HYBRIDSWAP \
+            --enable CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK \
+            --enable CRYSTAL_HYBRIDSWAP_SDDC \
+            --enable CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD \
+            --set-str CRYSTAL_HYBRIDSWAP_ZRAM_DEF_COMP "lz4kds"
+
+          make ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          echo "=== Key config check ==="
+          grep -E "^CONFIG_(ZRAM|ZSMALLOC|CRYSTAL_HYBRIDSWAP|LTO_|CFI_CLANG|SHADOW_CALL_STACK|MODVERSIONS)" .config
+
+          # Build vmlinux + modules to generate exact Module.symvers CRCs and zram.ko
+          make ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) vmlinux modules
+
+          KO_PATH="drivers/block/crystal_hybridswap/zram.ko"
+          test -f "$KO_PATH"
+          llvm-strip --strip-debug "$KO_PATH"
+
+          echo "=== Module verification ==="
+          strings "$KO_PATH" | grep -E "^(vermagic|depends|license|description|name)="
+          llvm-nm -u "$KO_PATH" | head -n 30
+
+          mkdir -p ../out
+          cp "$KO_PATH" ../out/zram.ko
+          cp Module.symvers ../out/Module.symvers
+          cp .config ../out/built.config
+          cp -r ../upstream_zram/magisk_module ../out/upstream_magisk_module
+          ls -lh ../out/zram.ko
+
+      - name: Upload zram.ko and build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zram-lz4kds-sddc-6.1.157-Wild
+          path: out/
